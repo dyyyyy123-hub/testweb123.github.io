@@ -1,0 +1,637 @@
+import streamlit as st
+import pandas as pd
+import altair as alt
+import urllib.parse
+import uuid
+from datetime import datetime
+from snowflake.snowpark.context import get_active_session
+
+st.set_page_config(layout="wide")
+session = get_active_session()
+database = str.replace(session.get_current_database(), '"', '')
+session_state = st.session_state
+login_name = str(st.experimental_user['email']).lower()
+sess_curr_role = str(session.get_current_role()).replace('"', '')
+widget_id = (id for id in range(1, 1000000))
+
+if 'mpg_uuid_key' not in session_state \
+or 'geo_uuid_key' not in session_state \
+or 'tp_uuid_key' not in session_state:
+    session_state.mpg_uuid_key = str(uuid.uuid4())
+    session_state.geo_uuid_key = str(uuid.uuid4())
+    session_state.tp_uuid_key = str(uuid.uuid4())
+def update_key():
+    session_state.mpg_uuid_key = str(uuid.uuid4())
+    session_state.geo_uuid_key = str(uuid.uuid4())
+    session_state.tp_uuid_key = str(uuid.uuid4())
+validated_time = datetime.today().strftime('%Y-%m-%d')
+
+role_tag = sess_curr_role.split('_')[-1]
+app_domain = "MARKET"
+#app_subdomain = ""
+app_name = "CHC A&P - GBL MARKET RESPONSE CURVE"
+
+st.title(f"{app_name}🌎")
+st.write("This application is used to update the mappings and validate the data for GBL's Response curve")
+login_col, empty_col, feedback_col = st.columns(3)
+with feedback_col:
+    with st.expander("Give us your feedback!"):
+        df_feedback = pd.DataFrame(columns=["APP_NAME", "COUNTRY", "FEEDBACK_TYPE", "COMMENT", "USER_EMAIL", "CREATED_TS", "STATUS", "NOTIFICATION_STATUS", "MODIFIED_TS"])
+        feedback_app = "CHC_APA_GBL_MARKET_RESPONSE_CURVE"
+        feedback_country = "GBL"
+        send_flag = False
+        
+        st.write("Your feedback is very important to us. We'll use this information to improve our apps, add new functionalities to it and also fix bugs.")
+        
+        feedback_radio = st.radio("Feedback", 
+                                  ["👍", "💡", "👎"], 
+                                  index=None, 
+                                  captions=["Loved the app!", "An idea for improvement.", "Something is not working."], 
+                                  horizontal=True,
+                                  help = "Please, select one of the options to send your feedback.")
+        
+        if feedback_radio == "👍":
+            feedback_type = "THUMBS UP"
+            feedback_status = "CLOSED"
+            feedback_notification = "N/A"
+            st.write("That's great to hear! Thank you for sharing that with us.")
+            feedback_text = None
+            send_flag = True
+            
+        elif feedback_radio == "💡":
+            feedback_type = "IDEA"
+            feedback_status = "NEW"
+            feedback_notification = "PENDING"
+            feedback_text = st.text_input("Cool, we would love to hear your ideas! Please, write a summarized comment regarding the improvement or new functionality we can implement.", help="Your feedback will be logged in our systems, together with your email. Once we have an update for it we'll let you know.", max_chars=500)
+            send_flag = True if feedback_text and len(feedback_text) > 15 else False
+            
+        elif feedback_radio == "👎":
+            feedback_type = "THUMBS DOWN"
+            feedback_status = "NEW"
+            feedback_notification = "PENDING"
+            feedback_text = st.text_input("We are very sorry to hear that. Please, leave us a comment so we can work on fixing that.", help="Your feedback will be logged in our systems, together with your email. Once we have a solution for it we'll reach out to you.", max_chars=500)
+            send_flag = True if feedback_text and len(feedback_text) > 15 else False
+        
+        if send_flag:
+            feedback_button = st.button("Send feedback", disabled=False)
+        else:
+            feedback_button = st.button("Send feedback", disabled=True, help="In order to send your feedback, please write a meaningful comment with a mininum of 15 chars, and maximum of 500.")
+
+
+        if feedback_button:
+            row_feedback = pd.DataFrame([{"APP_NAME": feedback_app,
+                                          "COUNTRY": feedback_country,
+                                          "FEEDBACK_TYPE": feedback_type,
+                                          "COMMENT": feedback_text,
+                                          "USER_EMAIL": login_name,
+                                          "CREATED_TS": datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+                                          "STATUS": feedback_status,
+                                          "NOTIFICATION_STATUS": feedback_notification,
+                                          "MODIFIED_TS": datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+                                        }])
+            df_feedback = pd.concat([df_feedback, row_feedback], ignore_index=True)
+            session.write_pandas(df_feedback, "USER_FEEDBACK", database=database, schema="TECH")
+            st.success("Feedback sent and logged in our database! Thank you!")
+if role_tag in ["DEVELOPER", "PROC", "SYSADMIN", "ADMIN", "GBL"]:
+    market_filter = ""
+    geo_filter = market_filter
+
+else:
+    market_filter = f" AND COUNTRY = '{role_tag}' "
+    geo_filter = f" WHERE MARKET_CODE = '{role_tag}'"
+
+
+df_user_list = session.sql(f"""
+    SELECT DISTINCT
+        LOWER(MAIL) MAIL
+    FROM TECH.SIGNOFF_CONTACT_LIST
+    WHERE DOMAIN = '{app_domain}'
+    {market_filter}
+    ORDER BY MAIL;
+    """).to_pandas()
+
+
+
+def count_pendings():
+    mpg_mapping_count_df = session.sql(
+        """
+    SELECT
+        COUNT(*) MAP_COUNT
+    FROM STG_MARKET.RESPONSE_CURVES_MGP_MAPPING
+    """
+    ).to_pandas()
+    tp_mapping_count_df = session.sql(
+        """
+    SELECT
+        COUNT(*) MAP_COUNT
+    FROM STG_MARKET.RESPONSE_CURVES_TP_MAPPING
+    """
+    ).to_pandas()
+    geo_mapping_count_df = session.sql("""
+    
+    SELECT
+        COUNT(*) MAP_COUNT
+    FROM STG_MARKET.RESPONSE_CURVES_GEO_MAPPING;
+    """).to_pandas()
+
+    validation_count_df = session.sql(
+        """
+        SELECT
+            COUNT(*) VALIDATION_COUNT
+        FROM TECH.APA_DATA_VALIDATION
+        WHERE STATUS = 'PENDING'
+        AND COUNTRY = 'GBL'
+        AND SOURCE = 'MARKET_RESPONSE_CURVE'
+        """
+    ).to_pandas()
+
+    session_state.pending_mapping_count = mpg_mapping_count_df["MAP_COUNT"].values[0] + tp_mapping_count_df["MAP_COUNT"].values[0] + geo_mapping_count_df["MAP_COUNT"].values[0]
+    session_state.pending_validation_count = validation_count_df["VALIDATION_COUNT"].values[0]
+
+if login_name not in df_user_list["MAIL"].unique():
+    st.error("""You don't have access to this application.
+        \nCreate an "Active Directory - add or remove an item in a Group" 
+        request to be added to the "Snowflake E_APA_PROD_STREAMLIT_GBL" AD group.""")
+else:
+    with login_col:
+    
+        st.markdown(f"""**:green[You're currently logged in as:]** ***:green[{login_name}]***""")
+    
+    current_app = st.selectbox(
+        label="Select the app:", options=["Mapping", "Validation"]
+    )
+    count_pendings()
+
+    if current_app == "Mapping":
+        if session_state.pending_validation_count > 0:
+            st.error(
+                "There validation pending to be ingested, please come back later to proceed with data mapping (The data pipeline runs daily overnight)."
+            )
+        else:
+            
+            df_mpg_list = session.sql("""
+                SELECT
+                    *
+                FROM DWH_PRODUCT.V_BRANDS_IN_SCOPE_RC;
+                """).to_pandas()
+            
+            
+            df_mpg_mapping = session.sql("""
+                SELECT DISTINCT
+                    MARKET MARKET_LKP,
+                    MARKET_DIR MARKET_DIR_LKP,
+                    BRAND BRAND_LKP,
+                    BRAND_DIR BRAND_DIR_LKP,
+                    CASE
+                        WHEN MPG_KEY_FROM_MAP LIKE '0_UNMAPPED%' THEN NULL
+                        ELSE MPG_KEY_FROM_MAP
+                    END MPG_KEY_FROM_MAP,
+                    MARKET || '|_|' || MARKET_DIR || '|_|' || BRAND || '|_|' || BRAND_DIR COMPOSED_KEY
+                FROM PSA_MARKET.V_SFD_RESPONSE_CURVES_SRC
+                ORDER BY 5 DESC, 1, 2, 3, 4;
+                """).to_pandas()
+            df_tp_list = session.sql("""
+                SELECT
+                    TOUCHPOINT_BUSINESS_KEY,
+                    TOUCHPOINT_LVL2,
+                    TOUCHPOINT_LVL3,
+                    TOUCHPOINT_LVL4
+                FROM DWH_MEDIA.TOUCHPOINT_MASTER
+                ORDER BY 2, 3, 4, 1;
+                """).to_pandas()
+            
+            df_tp_mapping = session.sql("""
+                SELECT DISTINCT
+                    FILE_NAME FILE_NAME_LKP,
+                    CASE
+                        WHEN  TP_KEY_FROM_MAP LIKE '0_UNMAPPED%' THEN NULL
+                        ELSE  TP_KEY_FROM_MAP
+                    END TP_KEY_FROM_MAP
+                FROM PSA_MARKET.V_SFD_RESPONSE_CURVES_SRC
+                ORDER BY 2 DESC, 1;
+                """).to_pandas()
+            
+            df_geo_list = session.sql(f"""
+                SELECT
+                    MARKET_NAME,
+                    SUB_NATIONAL_NAME,
+                    ZONE_CODE,
+                    CURRENCY,
+                    GEO_CODE_BUSINESS_KEY
+                FROM DWH_REF.GEO_MASTER
+                ORDER BY 2, 3, 1;
+                """).to_pandas()
+                    
+            df_geo_mapping = session.sql(f"""
+                SELECT DISTINCT
+                    MARKET MARKET_LKP,
+                    MARKET_DIR MARKET_DIR_LKP,
+                    CASE
+                        WHEN  GEO_KEY_FROM_MAP LIKE '0_UNMAPPED%' THEN NULL
+                        ELSE  GEO_KEY_FROM_MAP
+                    END GEO_KEY_FROM_MAP,
+                    MARKET || '|_|' || MARKET_DIR  COMPOSED_KEY
+                FROM PSA_MARKET.V_SFD_RESPONSE_CURVES_SRC
+                ORDER BY 3 DESC, 1, 2;
+                """).to_pandas()
+    
+            columns_mpg = [
+                "MARKET_LKP",
+                "MARKET_DIR_LKP",
+                "BRAND_LKP",
+                "BRAND_DIR_LKP",
+                "NEW_MAP",
+                "MAIL",
+                "COMPOSED_KEY"
+            ]
+            columns_tp = [
+                "FILE_NAME_LKP",
+                "NEW_MAP",
+                "MAIL"
+            ]
+            columns_geo = [
+                "MARKET_LKP",
+                "MARKET_DIR_LKP",
+                "NEW_MAP",
+                "MAIL",
+                "COMPOSED_KEY"
+            ]
+            empty_df_mpg_mapping = pd.DataFrame(columns=columns_mpg)
+            empty_df_tp_mapping = pd.DataFrame(columns=columns_geo)
+            empty_df_geo_mapping = pd.DataFrame(columns=columns_geo)
+            mpg_tab, tp_tab, geo_tab = st.tabs(["Product", "Touchpoint", "Geo"])
+            
+            with mpg_tab:
+    
+                st.subheader("GBL Product List")
+                with st.expander("Check the product list"):
+                    st.write(
+                        """This is the current list of brands/sub-brands in scope for GBL on A&P with 
+                        their respective business keys."""
+                    )
+                    st.write(
+                        "Your selection below will be based on the business keys coming from this list"
+                    )
+                    st.dataframe(df_mpg_list, use_container_width=True)
+    
+                st.subheader("GBL Market Product Mapping")
+                session_state.df_select_mpg = st.dataframe(df_mpg_mapping.style.highlight_null(color="red"), 
+                                                         hide_index=True,
+                                                         on_select="rerun",
+                                                         selection_mode="multi-row",
+                                                         use_container_width=True,
+                                                         key=session_state.mpg_uuid_key)
+
+                
+                mpg_key = st.selectbox(
+                    label="Product Key",
+                    options=df_mpg_list["MARKET_PRODUCT_BUSINESS_KEY"].unique(),
+                )
+    
+                st.subheader("Selected mappings to be added:")
+                session_state.df_new_mpg_rows = df_mpg_mapping.iloc[session_state.df_select_mpg.selection.rows]
+                session_state.df_new_mpg_rows["NEW_MAP"] = mpg_key
+                session_state.df_new_mpg_rows["MAIL"] = login_name
+                session_state.df_new_mpg_rows = session_state.df_new_mpg_rows[columns_mpg]
+                st.dataframe(session_state.df_new_mpg_rows, use_container_width=True)
+    
+                def check_pending_mpg_mapping():
+                    pending_mapping_mpg = session.sql(
+                        """
+                        SELECT
+                            *
+                        FROM STG_MARKET.RESPONSE_CURVES_MGP_MAPPING;
+                        """
+                    ).to_pandas()
+                    pending_mapping_mpg = pending_mapping_mpg.reset_index(drop=True)
+                    return pending_mapping_mpg
+    
+                if "pending_mapping_mpg" not in session_state:
+                    session_state.pending_mapping_mpg = check_pending_mpg_mapping()
+    
+                if st.button("Submit New Mapping",key=next(widget_id)):
+                    if len(session_state.df_new_mpg_rows) > 0:
+                        with st.spinner("Ingesting validation table in Snowflake..."):
+                            session_state.df_new_mpg_rows["COMPOSED_KEY"] = session_state.df_new_mpg_rows["COMPOSED_KEY"].str.replace("'", "''")
+                            session.sql(
+                                f"""                            
+                                DELETE FROM STG_MARKET.RESPONSE_CURVES_MGP_MAPPING
+                                WHERE COMPOSED_KEY IN ('{"', '".join(session_state.df_new_mpg_rows["COMPOSED_KEY"].to_list())}');
+                                """
+                            ).collect()
+                            session.write_pandas(
+                                session_state.df_new_mpg_rows,
+                                "RESPONSE_CURVES_MGP_MAPPING",
+                                database=database,
+                                schema="STG_MARKET"
+                            )
+
+                            session_state.df_new_mpg_rows = pd.DataFrame(columns=columns_mpg)
+                            session_state.pending_mapping_mpg = check_pending_mpg_mapping()
+                        session_state.mpg_notification_message = ["Mapping table ingested into the database, data warehouse will be updated on the next pipeline refresh! This is the current list of brand mappings pending to be ingested:", "success"]
+                        update_key()
+                        st.rerun()
+                    else:
+                         session_state.mpg_notification_message = ["The mapping list is empty, add mappings to the list before hitting Submit.", "error"]
+    
+                if "mpg_notification_message" in session_state:
+                        if session_state.mpg_notification_message[-1] == "success":
+                            notification = st.success(session_state.mpg_notification_message[0])
+                        elif session_state.mpg_notification_message[-1] == "warning":
+                            notification = st.warning(session_state.mpg_notification_message[0])
+                        elif session_state.mpg_notification_message[-1] == "error":
+                            notification = st.error(session_state.mpg_notification_message[0])
+                        session_state.mpg_notification_message = ['', '']
+        
+                if len(session_state.pending_mapping_mpg) > 0:
+                    st.dataframe(session_state.pending_mapping_mpg)
+                    if st.button("Cancel all brand mapping pending!",key=next(widget_id)):
+                        with st.spinner("Cancelling all brand mapping ingestion..."):
+                            session.sql(
+                                """                            
+                                TRUNCATE TABLE STG_MARKET.RESPONSE_CURVES_MGP_MAPPING;
+                                """
+                            ).collect()
+                            session_state.pending_mapping_mpg = check_pending_mpg_mapping()
+                        session_state.mpg_notification_message = ["All the items on the brand mapping list have been cancelled.", "warning"]
+                        st.rerun()
+
+            with tp_tab:
+                st.subheader("GBL Touchpoint List")
+                with st.expander("Check the Touchpoint list"): 
+                    st.write("""This is the current list of touchpoints in scope for GBL on A&P with 
+                    their respective business keys.""")
+                    st.write("Your selection below will be based on the business keys coming from this list")
+                    st.dataframe(df_tp_list, use_container_width=True)
+            
+                st.subheader("GBL Touchpoint Mapping")
+
+                session_state.df_select_tp = st.dataframe(df_tp_mapping.style.highlight_null(color="red"), 
+                                                        use_container_width=True, 
+                                                        hide_index=True,
+                                                        on_select="rerun",
+                                                        selection_mode="multi-row",
+                                                        key=session_state.tp_uuid_key)
+
+                tp_key = st.selectbox(
+                    label="Select the Touchpoint Key to map to the selected rows:",
+                    options=df_tp_list["TOUCHPOINT_BUSINESS_KEY"].tolist(),key=next(widget_id)
+                )
+            
+                st.subheader("Selected touchpoints to be added:")
+                session_state.df_tp_rows = df_tp_mapping.iloc[session_state.df_select_tp.selection.rows]
+                session_state.df_tp_rows["NEW_MAP"] = tp_key
+                session_state.df_tp_rows["MAIL"] = login_name
+                session_state.df_tp_rows = session_state.df_tp_rows[columns_tp]
+                st.dataframe(session_state.df_tp_rows, use_container_width=True)
+
+                def check_pending_tp_mapping():
+                    pending_mapping_tp = session.sql("""
+                        SELECT
+                            *
+                        FROM STG_MARKET.RESPONSE_CURVES_TP_MAPPING;
+                        """).to_pandas()
+                    pending_mapping_tp = pending_mapping_tp.reset_index(drop=True)
+                    return pending_mapping_tp
+    
+                if "pending_mapping_tp" not in session_state:
+                    session_state.pending_mapping_tp = check_pending_tp_mapping()
+                
+                if st.button("Submit New Mapping", key=next(widget_id)):
+                    if len(session_state.df_tp_rows) > 0:
+                        with st.spinner("Ingesting validation table in Snowflake..."):
+                            session.sql(f"""                            
+                                DELETE FROM STG_MARKET.RESPONSE_CURVES_TP_MAPPING
+                                WHERE FILE_NAME_LKP IN ('{"', '".join(session_state.df_tp_rows["FILE_NAME_LKP"].to_list())}');
+                                """).collect()
+                            session.write_pandas(session_state.df_tp_rows, "RESPONSE_CURVES_TP_MAPPING", database=database, schema="STG_MARKET")
+                            empty_df_tp_mapping = pd.DataFrame(columns=columns_tp)
+                            session_state.df_tp_rows = empty_df_tp_mapping
+                            session_state.pending_mapping_tp = check_pending_tp_mapping()
+                            session_state.tp_notification_message = ["Touchpoint table ingested into the database, data warehouse will be updated on the next pipeline refresh! This is the current list of touchpoint mappings pending to be ingested:", "success"]
+                        update_key()
+                        st.rerun()
+                    else:
+                        session_state.tp_notification_message = ["The touchpoint list is empty, add mappings to the list before hitting Submit.", "error"]
+
+                if "tp_notification_message" in session_state:
+                    if session_state.tp_notification_message[-1] == "success":
+                        notification = st.success(session_state.tp_notification_message[0])
+                    elif session_state.tp_notification_message[-1] == "warning":
+                        notification = st.warning(session_state.tp_notification_message[0])
+                    elif session_state.tp_notification_message[-1] == "error":
+                        notification = st.error(session_state.tp_notification_message[0])
+                    session_state.tp_notification_message = ['', '']
+    
+                if len(session_state.pending_mapping_tp) > 0:
+                    st.warning("This is the current list of touchpoint mappings pending to be ingested:")
+                    if st.button("Cancel all touchpoint mapping pending!"):
+                        with st.spinner("Cancelling all touchpoing mapping ingestion..."):
+                            session.sql("""                            
+                                TRUNCATE TABLE STG_MARKET.RESPONSE_CURVES_TP_MAPPING;
+                                """).collect()
+                            session_state.pending_mapping_tp = check_pending_tp_mapping()
+                        st.warning("All the items on the touchpoint mapping list have been cancelled.")
+                    st.dataframe(session_state.pending_mapping_tp)
+
+            with geo_tab:
+                st.subheader("GBL Geo List")
+                with st.expander("Check the GEO list"):
+                    st.write("""This is the current list of Geo in scope for GBL on A&P with 
+                        their respective business keys.""")
+                    st.write("Your selection below will be based on the business keys coming from this list")
+                    st.dataframe(df_geo_list, use_container_width=True)
+                st.subheader("GBL GEO Mapping")
+                session_state.df_select_geo = st.dataframe(df_geo_mapping.style.highlight_null(color="red"), 
+                                                         hide_index=True,
+                                                         on_select="rerun",
+                                                         selection_mode="multi-row",
+                                                         use_container_width=True,
+                                                         key=session_state.geo_uuid_key)
+                
+                geo_key = st.selectbox(
+                    label="Geo Key",
+                    options=df_geo_list["GEO_CODE_BUSINESS_KEY"].tolist(),key=next(widget_id)
+                )
+                st.subheader("Selected mappings to be added:")
+                session_state.df_new_geo_rows = df_geo_mapping.iloc[session_state.df_select_geo.selection.rows]
+                session_state.df_new_geo_rows["NEW_MAP"] = geo_key
+                session_state.df_new_geo_rows["MAIL"] = login_name
+                session_state.df_new_geo_rows = session_state.df_new_geo_rows[columns_geo]
+                st.dataframe(session_state.df_new_geo_rows, use_container_width=True)
+                def check_pending_geo_mapping():
+                    pending_mapping_geo = session.sql("""
+                        SELECT
+                            *
+                        FROM STG_MARKET.RESPONSE_CURVES_GEO_MAPPING;
+                        """).to_pandas()
+                    pending_mapping_geo = pending_mapping_geo.reset_index(drop=True)
+                    return pending_mapping_geo
+    
+                if "pending_mapping_geo" not in session_state:
+                    session_state.pending_mapping_geo = check_pending_geo_mapping()
+                
+                if st.button("Submit New Mapping",key=next(widget_id)):
+                    if len(session_state.df_new_geo_rows) > 0:
+                        with st.spinner("Ingesting validation table in Snowflake..."):
+                            session.sql(f"""                            
+                                DELETE FROM STG_MARKET.RESPONSE_CURVES_GEO_MAPPING
+                                WHERE COMPOSED_KEY IN ('{"', '".join(session_state.df_new_geo_rows["COMPOSED_KEY"].to_list())}');
+                                """).collect()
+                            session.write_pandas(session_state.df_new_geo_rows, "RESPONSE_CURVES_GEO_MAPPING", database=database, schema="STG_MARKET")
+                            session_state.df_new_geo_rows = pd.DataFrame(columns=columns_geo)
+                            session_state.pending_mapping_geo = check_pending_geo_mapping()
+                        session_state.geo_notification_message = ["Mapping table ingested into the database, data warehouse will be updated on the next pipeline refresh! This is the current list of brand mappings pending to be ingested:", "success"]
+                        update_key()
+                        st.rerun()
+                    else:
+                         session_state.geo_notification_message = ["The mapping list is empty, add mappings to the list before hitting Submit.", "error"]
+    
+                if "geo_notification_message" in session_state:
+                        if session_state.geo_notification_message[-1] == "success":
+                            notification = st.success(session_state.geo_notification_message[0])
+                        elif session_state.geo_notification_message[-1] == "warning":
+                            notification = st.warning(session_state.geo_notification_message[0])
+                        elif session_state.geo_notification_message[-1] == "error":
+                            notification = st.error(session_state.geo_notification_message[0])
+                        session_state.geo_notification_message = ['', '']
+            
+                if len(session_state.pending_mapping_geo) > 0:
+                    st.dataframe(session_state.pending_mapping_geo)
+                    if st.button("Cancel all Geo mapping pending!",key=next(widget_id)):
+                        with st.spinner("Cancelling all Geo mapping ingestion..."):
+                            session.sql("""                            
+                                TRUNCATE TABLE STG_MARKET.RESPONSE_CURVES_GEO_MAPPING;
+                                """).collect()
+                            session_state.pending_mapping_geo = check_pending_geo_mapping()
+                        session_state.geo_notification_message = ["All the items on the brand mapping list have been cancelled.", "warning"]
+                        st.rerun()
+    if current_app == "Validation":
+
+        market_list = session.sql("""
+            SELECT DISTINCT 
+                UPPER(CASE 
+                    WHEN MARKET_CODE IS NULL AND REGION_CODE = 'UK' THEN 'UK'
+                    ELSE MARKET_CODE 
+                END) AS MARKET_CODE,
+                UPPER(CASE 
+                    WHEN MARKET_CODE IS NULL AND REGION_CODE = 'UK' THEN 'UK'
+                    ELSE MARKET 
+                END) AS MARKET
+            FROM DWH_MARKET.V_SFD_RESPONSE_CURVES
+            ORDER BY 1
+        """).to_pandas().dropna(subset=["MARKET_CODE"])
+    
+        market_code = st.selectbox("Select Country (Market Code):", market_list["MARKET_CODE"].tolist(), key=next(widget_id))
+    
+        if market_code == "UK":
+            brand_list = session.sql(f"""
+                SELECT DISTINCT BRAND
+                FROM DWH_MARKET.V_SFD_RESPONSE_CURVES
+                WHERE REGION_CODE = 'UK'
+            """).to_pandas()
+        else:
+            brand_list = session.sql(f"""
+                SELECT DISTINCT BRAND
+                FROM DWH_MARKET.V_SFD_RESPONSE_CURVES
+                WHERE MARKET_CODE = '{market_code}'
+            """).to_pandas()
+    
+        brand = st.selectbox("Select the brand to validate:", brand_list["BRAND"].tolist(), key=next(widget_id))
+    
+        year_list = session.sql("""
+            SELECT DISTINCT EXTRACT(YEAR FROM PERIOD_START) AS YEAR
+            FROM DWH_MARKET.V_SFD_RESPONSE_CURVES
+            ORDER BY YEAR
+        """).to_pandas()
+    
+        year = st.selectbox("Select Year:", year_list["YEAR"].tolist(), key=next(widget_id))
+    
+        if market_code == "UK":
+            touchpoint_list = session.sql(f"""
+                SELECT DISTINCT RESPONSE_TOUCHPOINT AS TOUCHPOINT_BK
+                FROM DWH_MARKET.V_SFD_RESPONSE_CURVES
+                WHERE CURVE_TYPE = 'tactic'
+                  AND BRAND = '{brand}'
+                  AND REGION_CODE = 'UK'
+            """).to_pandas()
+        else:
+            touchpoint_list = session.sql(f"""
+                SELECT DISTINCT RESPONSE_TOUCHPOINT AS TOUCHPOINT_BK
+                FROM DWH_MARKET.V_SFD_RESPONSE_CURVES
+                WHERE CURVE_TYPE = 'tactic'
+                  AND BRAND = '{brand}'
+                  AND MARKET_CODE = '{market_code}'
+            """).to_pandas()
+    
+        touchpoint = st.selectbox("Select Touchpoint (TACTIC):", touchpoint_list["TOUCHPOINT_BK"].tolist(), key=next(widget_id))
+    
+        market_filter = "REGION_CODE = 'UK'" if market_code == "UK" else f"MARKET_CODE = '{market_code}'"
+    
+        query = f"""
+            SELECT 
+                MARKET,
+                IMPACTABLE_SALES,
+                SPEND,
+                UPLIFT,
+                PERIOD_START,
+                BRAND,
+                RESPONSE_TOUCHPOINT AS TOUCHPOINT_BK,
+                METRIC
+            FROM DWH_MARKET.V_SFD_RESPONSE_CURVES
+            WHERE BRAND = '{brand}'
+              AND EXTRACT(YEAR FROM PERIOD_START) = {year}
+              AND RESPONSE_TOUCHPOINT = '{touchpoint}'
+              AND {market_filter}
+              AND UPLIFT != 1
+    
+            UNION  
+    
+            SELECT 
+                MARKET,
+                IMPACTABLE_SALES,
+                SPEND,
+                UPLIFT,
+                PERIOD_START,
+                BRAND,
+                RESPONSE_TOUCHPOINT AS TOUCHPOINT_BK,
+                METRIC
+            FROM (
+                SELECT *,
+                       ROW_NUMBER() OVER (
+                           PARTITION BY BRAND, MARKET_CODE, RESPONSE_TOUCHPOINT
+                           ORDER BY PERIOD_START DESC
+                       ) AS RN
+                FROM DWH_MARKET.V_SFD_RESPONSE_CURVES
+                WHERE BRAND = '{brand}'
+                  AND EXTRACT(YEAR FROM PERIOD_START) = {year}
+                  AND RESPONSE_TOUCHPOINT = '{touchpoint}'
+                  AND {market_filter}
+                  AND UPLIFT = 1
+            ) AS filtered_current
+            WHERE RN = 1
+        """
+    
+        curve_data = session.sql(query).to_pandas()
+        curve_data = curve_data.drop_duplicates(subset=['IMPACTABLE_SALES', 'SPEND', 'UPLIFT'])
+        curve_data = curve_data.sort_values(by='IMPACTABLE_SALES')
+    
+        if not curve_data.empty:
+            base = alt.Chart(curve_data[curve_data["UPLIFT"] != 1]).mark_line(interpolate='monotone').encode(
+                x=alt.X('IMPACTABLE_SALES:Q', title='Impactable Sales'),
+                y=alt.Y('SPEND:Q', title='Spend'),
+                tooltip=['IMPACTABLE_SALES', 'SPEND']
+            ).properties(title='Impactable Sales Curve')
+    
+            current_point = curve_data[curve_data['UPLIFT'] == 1].drop_duplicates(subset=['IMPACTABLE_SALES', 'SPEND'])
+            point = alt.Chart(current_point).mark_point(
+                filled=True, size=100, color='orange'
+            ).encode(
+                x='IMPACTABLE_SALES:Q',
+                y='SPEND:Q',
+                tooltip=['IMPACTABLE_SALES', 'SPEND']
+            )
+    
+            st.altair_chart(base + point, use_container_width=True)
+        else:
+            st.warning("No data available for selected filters.")
